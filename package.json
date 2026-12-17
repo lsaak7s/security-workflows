@@ -1,0 +1,24 @@
+{
+  "name": "security-workflows",
+  "version": "1.0.0",
+  "description": "Reusable GitHub Actions security workflows for Node.js/TypeScript projects",
+  "private": true,
+  "scripts": {
+    "test:workflow": "echo 'Test by using in a real project'"
+  },
+  "keywords": [
+    "github-actions",
+    "security",
+    "reusable-workflow",
+    "codeql",
+    "gitleaks",
+    "npm-audit",
+    "depcheck"
+  ],
+  "author": "Isaac Alves <isaacalves.dev@gmail.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/lsaak7s/security-workflows.git"
+  }
+}

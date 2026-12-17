@@ -1,0 +1,245 @@
+name: Reusable Security Checks
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: 'Node.js version'
+        type: string
+        default: '20'
+      audit-level:
+        description: 'npm audit level (low, moderate, high, critical)'
+        type: string
+        default: 'high'
+      run-sast:
+        description: 'Run CodeQL SAST analysis'
+        type: boolean
+        default: true
+      run-secrets:
+        description: 'Run secret scanning (gitleaks)'
+        type: boolean
+        default: true
+      run-depcheck:
+        description: 'Check for unused dependencies'
+        type: boolean
+        default: true
+      fail-on-audit:
+        description: 'Fail workflow on audit findings'
+        type: boolean
+        default: true
+    secrets:
+      GITHUB_TOKEN:
+        required: true
+
+jobs:
+  # 1. Dependency Audit (npm audit)
+  dependency-audit:
+    name: Dependency Audit
+    if: ${{ inputs.audit-level != 'none' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run npm audit
+        id: audit
+        run: |
+          npm audit --audit-level=${{ inputs.audit-level }} --json > audit-report.json || true
+          cat audit-report.json
+
+      - name: Upload audit report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: npm-audit-report
+          path: audit-report.json
+          retention-days: 7
+
+      - name: Fail on vulnerabilities
+        if: ${{ inputs.fail-on-audit && fromJson(steps.audit.outputs.audit-report).metadata.vulnerabilities.total > 0 }}
+        run: |
+          echo "::error::npm audit found vulnerabilities at ${{ inputs.audit-level }} level or above"
+          exit 1
+
+  # 2. Secret Scanning (gitleaks)
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    if: ${{ inputs.run-secrets }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Full history for secret scanning
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        with:
+          config: ''
+          args: '--verbose --redact'
+
+  # 3. SAST with CodeQL
+  sast:
+    name: SAST (CodeQL)
+    if: ${{ inputs.run-sast }}
+    runs-on: ubuntu-latest
+    permissions:
+      security-events: write
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript, typescript]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-extended,security-and-quality
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: /language:${{ matrix.language }}
+
+  # 4. Unused Dependencies Check (depcheck)
+  depcheck:
+    name: Unused Dependencies (depcheck)
+    if: ${{ inputs.run-depcheck }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run depcheck
+        run: npx depcheck --json > depcheck-report.json || true
+
+      - name: Check for unused
+        id: depcheck
+        run: |
+          UNUSED=$(jq -r '.dependencies | length' depcheck-report.json)
+          UNUSED_DEV=$(jq -r '.devDependencies | length' depcheck-report.json)
+          TOTAL=$((UNUSED + UNUSED_DEV))
+          echo "unused=$UNUSED" >> $GITHUB_OUTPUT
+          echo "unused-dev=$UNUSED_DEV" >> $GITHUB_OUTPUT
+          echo "total=$TOTAL" >> $GITHUB_OUTPUT
+          if [ "$TOTAL" -gt 0 ]; then
+            echo "::warning::Found $TOTAL unused dependencies ($UNUSED prod + $UNUSED_DEV dev)"
+            cat depcheck-report.json
+          fi
+
+      - name: Upload depcheck report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: depcheck-report
+          path: depcheck-report.json
+          retention-days: 7
+
+  # 5. Security Headers Check (post-deploy - manual trigger)
+  security-headers:
+    name: Security Headers Check
+    if: false  # Disabled by default - enable for staging/production URLs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Check Security Headers
+        run: |
+          cat > check-headers.js << 'EOF'
+          const url = process.env.TARGET_URL || 'https://staging.example.com';
+          const response = await fetch(url, { method: 'HEAD' });
+          const headers = Object.fromEntries(response.headers.entries());
+          
+          const required = {
+            'x-frame-options': ['DENY', 'SAMEORIGIN'],
+            'x-content-type-options': ['nosniff'],
+            'referrer-policy': ['strict-origin-when-cross-origin', 'no-referrer', 'same-origin'],
+            'permissions-policy': [/.*/],
+            'content-security-policy': [/.*/],
+            'strict-transport-security': [/.*/],
+          };
+          
+          console.log('Checking:', url);
+          console.log('---');
+          
+          let passed = 0;
+          let failed = 0;
+          
+          for (const [header, validValues] of Object.entries(required)) {
+            const value = headers[header];
+            if (!value) {
+              console.log(`❌ MISSING: ${header}`);
+              failed++;
+            } else {
+              const ok = validValues.some(v => v instanceof RegExp ? v.test(value) : v === value);
+              if (ok) {
+                console.log(`✅ ${header}: ${value}`);
+                passed++;
+              } else {
+                console.log(`⚠️  WEAK: ${header}: ${value}`);
+                failed++;
+              }
+            }
+          }
+          
+          console.log('---');
+          console.log(`Passed: ${passed}, Failed: ${failed}`);
+          process.exit(failed > 0 ? 1 : 0);
+          EOF
+          node check-headers.js
+        env:
+          TARGET_URL: ${{ vars.STAGING_URL }}
+
+  # 6. Summary Job
+  security-summary:
+    name: Security Summary
+    needs: [dependency-audit, secret-scan, sast, depcheck]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Print Summary
+        run: |
+          echo "## 🔒 Security Checks Summary"
+          echo ""
+          echo "| Check | Status |"
+          echo "|-------|--------|"
+          echo "| Dependency Audit | ${{ needs.dependency-audit.result }} |"
+          echo "| Secret Scan | ${{ needs.secret-scan.result }} |"
+          echo "| SAST (CodeQL) | ${{ needs.sast.result }} |"
+          echo "| Unused Dependencies | ${{ needs.depcheck.result }} |"
+          echo ""
+          if [[ "${{ needs.dependency-audit.result }}" == "failure" ]] || [[ "${{ needs.secret-scan.result }}" == "failure" ]] || [[ "${{ needs.sast.result }}" == "failure" ]]; then
+            echo "❌ **Security checks failed** - Review the logs above"
+            exit 1
+          else
+            echo "✅ **All security checks passed**"
+          fi
